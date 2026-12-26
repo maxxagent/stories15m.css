@@ -1,0 +1,194 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>stories15m.css — TinyLlama-15M in pure CSS calc</title>
+<style>
+body{font-family:system-ui,"Noto Sans CJK SC",sans-serif;max-width:860px;margin:40px auto;padding:0 16px;background:#0d1117;color:#e6edf3}
+h1{font-size:26px} .sub{color:#8b949e;line-height:1.7}
+input,button{font-size:16px;padding:10px;border-radius:8px;border:1px solid #30363d;background:#161b22;color:#e6edf3}
+button{background:#238636;border-color:#238636;cursor:pointer;font-weight:700}
+pre{background:#161b22;border:1px solid #30363d;border-radius:10px;padding:16px;min-height:140px;white-space:pre-wrap;word-break:break-word;line-height:1.7}
+.log{color:#8b949e;font-size:13px;line-height:1.6;white-space:pre-wrap}
+.probe{position:absolute;visibility:hidden;left:-9999px;top:-9999px;height:1px}
+code{background:#21262d;padding:1px 5px;border-radius:5px}
+</style></head><body>
+<h1>stories15m.css</h1>
+<p class="sub">ModelCloud/<b>tinyllama-15M-stories</b>（15,191,712 参数，F16 原始权重 30 MB）跑在浏览器里：<br>
+V8 每次<b>动态把 safetensors 权重转成 CSS <code>calc()</code></b>，逐层注入 <code>:root</code>，再用宽度探针读回结果。没有预展开的 362 MB CSS，权重文件原样动态加载。</p>
+<p><input id="prompt" size="44" placeholder="留空 = 从 &lt;s&gt; 生成故事；也可输入英文 prompt" value=""> <button id="go">生成</button> <span id="status">未加载</span></p>
+<pre id="out">按下生成，等待权重下载…</pre>
+<div class="log" id="log"></div>
+<div id="probes"></div>
+<script>
+const CFG={hidden:288,layers:6,heads:6,headDim:48,inter:768,vocab:32000,theta:10000,eps:1e-5};
+const $=id=>document.getElementById(id);
+function log(s){ $('log').textContent += s+'\n'; }
+function f16ToFloat(u){
+  const sign=(u&0x8000)?-1:1, exp=(u>>10)&0x1f, frac=u&0x3ff;
+  if(exp===0) return sign*5.929589478539860e-08*frac;
+  if(exp===31) return frac?NaN:sign*Infinity;
+  return sign*Math.pow(2,exp-15)*(1+frac/1024);
+}
+async function loadModel(){
+  const buf=await (await fetch('model.safetensors')).arrayBuffer();
+  const dv=new DataView(buf);
+  const hlen=Number(dv.getBigUint64(0,true));
+  const header=JSON.parse(new TextDecoder().decode(new Uint8Array(buf.slice(8,8+hlen))));
+  const base=8+hlen; const tensors={};
+  for(const [name,t] of Object.entries(header)){
+    if(!t.data_offsets) continue;
+    const [s,e]=t.data_offsets; const arr=new Float32Array((e-s)/2);
+    for(let i=0;i<arr.length;i++) arr[i]=f16ToFloat(dv.getUint16(base+s+2*i,true));
+    tensors[name]=arr;
+  }
+  return tensors;
+}
+let engineStyle=document.createElement('style'); document.head.appendChild(engineStyle);
+const probes={out:[],m:[]};
+function makeProbes(kind,n){
+  for(let i=probes[kind].length;i<n;i++){
+    const d=document.createElement('div'); d.className='probe';
+    const prefix = kind==='m' ? 'm' : 'out';
+    d.style.width=`calc(var(--${prefix}_${i})*10px + 2000px)`;
+    $('probes').appendChild(d); probes[kind].push(d);
+  }
+}
+function readProbes(kind,n){
+  makeProbes(kind,n);
+  // force reflow then read widths
+  void probes[kind][0].offsetWidth;
+  const out=new Float32Array(n);
+  for(let i=0;i<n;i++) out[i]=(probes[kind][i].getBoundingClientRect().width-2000)/10;
+  return out;
+}
+function fmt(w){ return Number(w.toFixed(6)).toString(); }
+function linear(W,inVec,outDim,inDim){
+  let css=':root{';
+  for(let i=0;i<inDim;i++) css+=`--in_${i}:${fmt(inVec[i])};`;
+  for(let r=0;r<outDim;r++){
+    let parts=''; const row=W.subarray(r*inDim,(r+1)*inDim);
+    for(let i=0;i<inDim;i++){
+      const w=row[i]; if(w===0) continue;
+      const term=`${Math.abs(w).toFixed(6)}*var(--in_${i})`;
+      if(parts==='') parts=(w<0?'-':'')+term; else parts+=(w<0?' - ':' + ')+term;
+    }
+    css+=`--out_${r}:calc(${parts||'0'});`;
+  }
+  css+='}'; engineStyle.textContent=css;
+  return readProbes('out',outDim);
+}
+function rmsNorm(x,w){
+  let ss=''; for(let i=0;i<x.length;i++) ss+=(i?' + ':'')+`var(--in_${i})*var(--in_${i})`;
+  let css=':root{';
+  for(let i=0;i<x.length;i++) css+=`--in_${i}:${fmt(x[i])};`;
+  css+=`--rms:calc(sqrt((${ss})/${x.length} + ${CFG.eps}));`;
+  for(let i=0;i<x.length;i++) css+=`--out_${i}:calc(var(--in_${i})/var(--rms)*${fmt(w[i])});`;
+  css+='}'; engineStyle.textContent=css;
+  return readProbes('out',x.length);
+}
+function siluMul(gate,up){
+  let css=':root{';
+  for(let i=0;i<gate.length;i++) css+=`--g_${i}:${fmt(gate[i])};--u_${i}:${fmt(up[i])};--m_${i}:calc(var(--g_${i})/(1 + exp(-1 * var(--g_${i}))) * var(--u_${i}));`;
+  css+='}'; engineStyle.textContent=css;
+  return readProbes('m',gate.length);
+}
+// ---------- tokenizer (BPE, ▁ = space) ----------
+let vocab={}, invVocab={}, ranks={};
+async function loadTokenizer(){
+  const t=await (await fetch('tokenizer.json')).json();
+  vocab=t.model.vocab; invVocab=Object.fromEntries(Object.entries(vocab).map(([k,v])=>[v,k]));
+  t.model.merges.forEach((m,r)=>{ const [a,b]=m.split(' '); ranks[a+'\u0001'+b]=r; });
+}
+function encode(text){
+  let s='\u2581'+text.replace(/ /g,'\u2581');
+  let syms=[...s];
+  while(true){
+    let bestRank=Infinity,bestIdx=-1;
+    for(let i=0;i<syms.length-1;i++){ const r=ranks[syms[i]+'\u0001'+syms[i+1]]; if(r!==undefined&&r<bestRank){bestRank=r;bestIdx=i;} }
+    if(bestIdx<0) break;
+    syms.splice(bestIdx,2,syms[bestIdx]+syms[bestIdx+1]);
+  }
+  return syms.map(s=>vocab[s]??0);
+}
+function decode(ids){ return ids.map(id=>invVocab[id]??'').join('').replace(/\u2581/g,' ').replace(/^ /,''); }
+// ---------- forward ----------
+function rope(v,pos){
+  const out=new Float32Array(v);
+  for(let h=0;h<CFG.heads;h++) for(let d=0;d<CFG.headDim/2;d++){
+    const freq=Math.pow(CFG.theta,-2*d/CFG.headDim), a=pos*freq, c=Math.cos(a), s=Math.sin(a);
+    const i=h*CFG.headDim+d*2, x=v[i], y=v[i+1];
+    out[i]=x*c-y*s; out[i+1]=x*s+y*c;
+  }
+  return out;
+}
+function forwardToken(T,tokenId,pos,cache){
+  let h=Float32Array.from(T['model.embed_tokens.weight'].subarray(tokenId*CFG.hidden,(tokenId+1)*CFG.hidden));
+  for(let L=0;L<CFG.layers;L++){
+    const p=`model.layers.${L}.`;
+    const hn=rmsNorm(h,T[p+'input_layernorm.weight']);
+    const q=rope(linear(T[p+'self_attn.q_proj.weight'],hn,CFG.hidden,CFG.hidden),pos);
+    const k=rope(linear(T[p+'self_attn.k_proj.weight'],hn,CFG.hidden,CFG.hidden),pos);
+    const v=linear(T[p+'self_attn.v_proj.weight'],hn,CFG.hidden,CFG.hidden);
+    (cache[L]??=[]).push({k,v});
+    // attention in JS (scores/softmax), matmuls above are CSS
+    const attn=new Float32Array(CFG.hidden);
+    for(let hd=0;hd<CFG.heads;hd++){
+      const scores=cache[L].map(({k:kk})=>{
+        let dot=0; for(let d=0;d<CFG.headDim;d++) dot+=q[hd*CFG.headDim+d]*kk[hd*CFG.headDim+d];
+        return dot/Math.sqrt(CFG.headDim);
+      });
+      const mx=Math.max(...scores); const exps=scores.map(s=>Math.exp(s-mx)); const sum=exps.reduce((a,b)=>a+b,0);
+      for(let j=0;j<cache[L].length;j++) for(let d=0;d<CFG.headDim;d++)
+        attn[hd*CFG.headDim+d]+=exps[j]/sum*cache[L][j].v[hd*CFG.headDim+d];
+    }
+    const o=linear(T[p+'self_attn.o_proj.weight'],attn,CFG.hidden,CFG.hidden);
+    for(let i=0;i<CFG.hidden;i++) h[i]+=o[i];
+    const pn=rmsNorm(h,T[p+'post_attention_layernorm.weight']);
+    const gate=linear(T[p+'mlp.gate_proj.weight'],pn,CFG.inter,CFG.hidden);
+    const up=linear(T[p+'mlp.up_proj.weight'],pn,CFG.inter,CFG.hidden);
+    const down=linear(T[p+'mlp.down_proj.weight'],siluMul(gate,up),CFG.hidden,CFG.inter);
+    for(let i=0;i<CFG.hidden;i++) h[i]+=down[i];
+  }
+  return rmsNorm(h,T['model.norm.weight']);
+}
+function nextToken(T,finalNorm){
+  // lm_head in CSS, 1000 vocab rows per chunk, tied embedding
+  const W=T['model.embed_tokens.weight']; let bestId=0,bestVal=-Infinity;
+  for(let base=0;base<CFG.vocab;base+=1000){
+    const chunk=Math.min(1000,CFG.vocab-base);
+    const logits=linear(W.subarray(base*CFG.hidden,(base+chunk)*CFG.hidden),finalNorm,chunk,CFG.hidden);
+    for(let i=0;i<chunk;i++) if(logits[i]>bestVal){bestVal=logits[i];bestId=base+i;}
+  }
+  return bestId;
+}
+let T=null;
+async function ensureLoaded(){
+  if(T) return;
+  $('status').textContent='下载权重…'; log('fetch model.safetensors (30 MB) + tokenizer.json');
+  T=await loadModel(); await loadTokenizer();
+  $('status').textContent='已加载：权重在 V8 里，逐层转 CSS';
+}
+$('go').onclick=async()=>{
+  const btn=$('go'); btn.disabled=true; $('out').textContent=''; $('log').textContent='';
+  try{
+    await ensureLoaded();
+    const prompt=$('prompt').value.trim();
+    let ids=[1]; if(prompt) ids=ids.concat(encode(prompt));
+    const cache={}; const t0=performance.now();
+    log(`输入 ids: [${ids}]`); log('逐 token：embedding → 6 层 CSS 线性层 → lm_head 分块 CSS');
+    for(let pos=0;pos<ids.length;pos++){
+      const fn=forwardToken(T,ids[pos],pos,cache);
+      if(pos===ids.length-1){ /* last prompt token: predict next below */ }
+      // predict next after every token, but only generate after prompt
+      const nxt=nextToken(T,fn);
+      if(pos>=ids.length-1){
+        ids.push(nxt);
+        $('out').textContent=decode(ids.slice(1));
+        log(`token ${ids.length-1}: ${invVocab[nxt]??nxt} (id ${nxt})`);
+        if(nxt===2 || ids.length-1>=48) break;
+      }
+    }
+    $('status').textContent=`完成：${ids.length-1} 个 token，${Math.round(performance.now()-t0)} ms`;
+  }catch(e){ $('status').textContent='出错'; log('ERROR '+e.stack); }
+  btn.disabled=false;
+};
+</script></body></html>
